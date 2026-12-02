@@ -1,0 +1,7 @@
+﻿*.class
+out/
+bin/
+.idea/
+.vscode/
+submissions/
+*.log
