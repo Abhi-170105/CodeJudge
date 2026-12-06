@@ -1,0 +1,26 @@
+Problem 2: Balanced Brackets
+Time Limit: 2.0 seconds
+
+Given T test cases, each containing a non-empty string S consisting only of
+characters '(', ')', '[', ']', '{', '}'. For each string, determine whether
+the brackets are balanced and properly nested.
+
+Print "YES" if balanced, or "NO" otherwise, one per line.
+
+Input Format:
+- First line: integer T (1 <= T <= 100)
+- Next T lines: each line contains a bracket string S (1 <= |S| <= 10000)
+
+Output Format:
+- T lines, each "YES" or "NO".
+
+Sample Input:
+3
+({[]})
+([)]
+((()
+
+Sample Output:
+YES
+NO
+NO

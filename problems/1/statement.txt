@@ -1,0 +1,20 @@
+Problem 1: Sum of Array
+Time Limit: 2.0 seconds
+
+Given an integer N (1 <= N <= 100000) followed by N integers A_1, A_2, ..., A_N
+(-10^9 <= A_i <= 10^9), compute and print the sum of all N integers.
+Note: The sum may exceed the 32-bit signed integer range (use 64-bit integer / long).
+
+Input Format:
+- First line: integer N
+- Second line: N space-separated integers
+
+Output Format:
+- A single integer representing the sum.
+
+Sample Input:
+5
+1 2 3 4 5
+
+Sample Output:
+15
