@@ -1,6 +1,7 @@
 package codejudge.server;
 
 import codejudge.common.Verdict;
+import codejudge.server.PlagiarismDetector.PlagiarismReport;
 import codejudge.server.ProblemRepository.LoadedProblem;
 import codejudge.server.ProblemRepository.TestCase;
 
@@ -40,10 +41,16 @@ public final class SubmissionJudge {
             Pattern.compile("\\bpublic\\s+static\\s+void\\s+main\\s*\\(");
 
     private final Path submissionsRoot;
+    private final PlagiarismDetector plagiarismDetector;
     private final AtomicLong sequence = new AtomicLong(1);
 
     public SubmissionJudge(Path submissionsRoot) throws IOException {
+        this(submissionsRoot, null);
+    }
+
+    public SubmissionJudge(Path submissionsRoot, PlagiarismDetector plagiarismDetector) throws IOException {
         this.submissionsRoot = submissionsRoot;
+        this.plagiarismDetector = plagiarismDetector;
         Files.createDirectories(submissionsRoot);
     }
 
@@ -151,6 +158,17 @@ public final class SubmissionJudge {
                 );
             }
 
+            PlagiarismReport plagiarismReport = PlagiarismReport.clean();
+            if (plagiarismDetector != null) {
+                plagiarismReport = plagiarismDetector.checkAndRecord(
+                        submissionId,
+                        username,
+                        problem.getInfo().getId(),
+                        lang,
+                        sourceCode
+                );
+            }
+
             long maxElapsedMs = 0L;
             for (int i = 0; i < totalTests; i++) {
                 TestCase tc = testCases.get(i);
@@ -165,7 +183,9 @@ public final class SubmissionJudge {
                             totalTests,
                             timeLimitMs,
                             "Time limit exceeded on test " + (i + 1) + " (" + tc.getName() + ")",
-                            ""
+                            "",
+                            true,
+                            plagiarismReport
                     );
                 }
                 if (run.exitCode != 0) {
@@ -176,7 +196,9 @@ public final class SubmissionJudge {
                             totalTests,
                             maxElapsedMs,
                             "Runtime error (exit code " + run.exitCode + ") on test " + (i + 1),
-                            run.stderr
+                            run.stderr,
+                            true,
+                            plagiarismReport
                     );
                 }
                 if (run.stdoutTruncated) {
@@ -187,7 +209,9 @@ public final class SubmissionJudge {
                             totalTests,
                             maxElapsedMs,
                             "Output limit exceeded / wrong answer on test " + (i + 1),
-                            ""
+                            "",
+                            true,
+                            plagiarismReport
                     );
                 }
 
@@ -201,7 +225,9 @@ public final class SubmissionJudge {
                             totalTests,
                             maxElapsedMs,
                             "Wrong answer on test " + (i + 1) + " (passed " + i + "/" + totalTests + ")",
-                            ""
+                            "",
+                            true,
+                            plagiarismReport
                     );
                 }
             }
@@ -213,7 +239,9 @@ public final class SubmissionJudge {
                     totalTests,
                     maxElapsedMs,
                     "All " + totalTests + " test cases passed",
-                    ""
+                    "",
+                    true,
+                    plagiarismReport
             );
         } catch (IOException e) {
             return new JudgeResult(
@@ -605,6 +633,8 @@ public final class SubmissionJudge {
         private final long timeMs;
         private final String details;
         private final String diagnostics;
+        private final boolean compiled;
+        private final PlagiarismReport plagiarismReport;
 
         public JudgeResult(
                 String submissionId,
@@ -615,6 +645,21 @@ public final class SubmissionJudge {
                 String details,
                 String diagnostics
         ) {
+            this(submissionId, verdict, passedTests, totalTests, timeMs, details, diagnostics,
+                    false, PlagiarismReport.clean());
+        }
+
+        public JudgeResult(
+                String submissionId,
+                Verdict verdict,
+                int passedTests,
+                int totalTests,
+                long timeMs,
+                String details,
+                String diagnostics,
+                boolean compiled,
+                PlagiarismReport plagiarismReport
+        ) {
             this.submissionId = submissionId;
             this.verdict = verdict;
             this.passedTests = passedTests;
@@ -622,6 +667,8 @@ public final class SubmissionJudge {
             this.timeMs = timeMs;
             this.details = details;
             this.diagnostics = diagnostics == null ? "" : diagnostics;
+            this.compiled = compiled;
+            this.plagiarismReport = plagiarismReport == null ? PlagiarismReport.clean() : plagiarismReport;
         }
 
         public String getSubmissionId() {
@@ -650,6 +697,14 @@ public final class SubmissionJudge {
 
         public String getDiagnostics() {
             return diagnostics;
+        }
+
+        public boolean isCompiled() {
+            return compiled;
+        }
+
+        public PlagiarismReport getPlagiarismReport() {
+            return plagiarismReport;
         }
     }
 }

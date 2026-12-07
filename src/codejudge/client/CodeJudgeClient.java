@@ -15,14 +15,32 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Scanner;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Interactive console client for CodeJudge (Stage 1: login, list/view problems, submit solutions).
+ * Interactive console client for CodeJudge with a background server listener thread
+ * for real-time countdowns, leaderboard pushes, and contest-end notifications.
  */
 public final class CodeJudgeClient {
+    private static final long REQUEST_TIMEOUT_SECONDS = 60L;
+
     private final String host;
     private final int port;
+    private final Object consoleLock = new Object();
+    private final ConcurrentHashMap<String, CompletableFuture<Message>> pendingRequests =
+            new ConcurrentHashMap<>();
+    private final AtomicLong reqSequence = new AtomicLong(1);
+
+    private volatile boolean closing = false;
+    private volatile boolean awaitingMenuInput = false;
+    private volatile String contestSummary = "NOT_STARTED";
 
     public CodeJudgeClient(String host, int port) {
         this.host = host;
@@ -35,8 +53,15 @@ public final class CodeJudgeClient {
             InputStream in = new BufferedInputStream(socket.getInputStream());
             OutputStream out = new BufferedOutputStream(socket.getOutputStream());
 
-            System.out.println("Connected to CodeJudge server at " + host + ":" + port);
-            String username = loginFlow(scanner, in, out);
+            Thread listenerThread = new Thread(() -> listenLoop(in), "server-listener");
+            listenerThread.setDaemon(true);
+            listenerThread.start();
+
+            synchronized (consoleLock) {
+                System.out.println("Connected to CodeJudge server at " + host + ":" + port);
+            }
+
+            String username = loginFlow(scanner, out);
             if (username == null) {
                 return;
             }
@@ -44,150 +69,292 @@ public final class CodeJudgeClient {
             boolean running = true;
             while (running) {
                 printMenu(username);
-                if (!scanner.hasNextLine()) {
-                    sendQuit(in, out);
+                awaitingMenuInput = true;
+                boolean hasLine = scanner.hasNextLine();
+                awaitingMenuInput = false;
+                if (!hasLine) {
+                    sendQuit(out);
                     break;
                 }
                 String choice = scanner.nextLine().trim();
                 switch (choice) {
                     case "1":
-                        listProblems(in, out);
+                        listProblems(out);
                         break;
                     case "2":
-                        viewProblem(scanner, in, out);
+                        viewProblem(scanner, out);
                         break;
                     case "3":
-                        submitSolution(scanner, in, out);
+                        submitSolution(scanner, out);
                         break;
                     case "4":
-                        sendQuit(in, out);
+                        viewLeaderboard(out);
+                        break;
+                    case "5":
+                        sendQuit(out);
                         running = false;
                         break;
                     default:
-                        System.out.println("Invalid option. Enter 1-4.");
+                        synchronized (consoleLock) {
+                            System.out.println("Invalid option. Enter 1-5.");
+                        }
                         break;
                 }
             }
         } catch (IOException e) {
-            System.err.println("Connection error: " + e.getMessage());
+            synchronized (consoleLock) {
+                System.err.println("Connection error: " + e.getMessage());
+            }
         }
     }
 
-    private static String loginFlow(Scanner scanner, InputStream in, OutputStream out) throws IOException {
+    private void listenLoop(InputStream in) {
+        try {
+            while (!closing) {
+                Message msg = MessageCodec.readMessage(in);
+                if (msg == null) {
+                    break;
+                }
+                String reqId = msg.getHeader("reqid");
+                if (reqId != null && !reqId.isEmpty()) {
+                    CompletableFuture<Message> future = pendingRequests.remove(reqId);
+                    if (future != null) {
+                        future.complete(msg);
+                        continue;
+                    }
+                }
+                handlePushMessage(msg);
+            }
+        } catch (IOException e) {
+            if (!closing) {
+                synchronized (consoleLock) {
+                    if (awaitingMenuInput) {
+                        System.out.println();
+                    }
+                    System.err.println("[Disconnected from server: " + e.getMessage() + "]");
+                }
+            }
+        } finally {
+            IOException closedErr = new IOException("Connection closed");
+            for (Map.Entry<String, CompletableFuture<Message>> entry : pendingRequests.entrySet()) {
+                if (pendingRequests.remove(entry.getKey(), entry.getValue())) {
+                    entry.getValue().completeExceptionally(closedErr);
+                }
+            }
+        }
+    }
+
+    private void handlePushMessage(Message msg) {
+        String type = msg.getType();
+        synchronized (consoleLock) {
+            if (awaitingMenuInput) {
+                System.out.println();
+            }
+            switch (type) {
+                case Protocol.TYPE_TIMER: {
+                    long remSec = parseLongOrZero(msg.getHeader("remainingsec"));
+                    boolean frozen = Boolean.parseBoolean(msg.getHeaderOrDefault("frozen", "false"));
+                    String status = msg.getHeaderOrDefault("status", "RUNNING");
+                    String formattedTime = formatSeconds(remSec);
+                    contestSummary = status + " (" + formattedTime + " left)";
+                    System.out.println("[TIMER] Contest #" + msg.getHeaderOrDefault("contestid", "?")
+                            + " | Remaining: " + formattedTime
+                            + " | Status: " + status
+                            + (frozen ? " [LEADERBOARD FROZEN]" : ""));
+                    break;
+                }
+                case Protocol.TYPE_LEADERBOARD: {
+                    System.out.println();
+                    printLeaderboardBlock("[LIVE LEADERBOARD]", msg);
+                    break;
+                }
+                case Protocol.TYPE_CONTEST_END: {
+                    contestSummary = "ENDED";
+                    System.out.println();
+                    System.out.println("================================================================");
+                    System.out.println("[CONTEST ENDED] Contest #" + msg.getHeaderOrDefault("contestid", "?")
+                            + " (" + msg.getHeaderOrDefault("reason", "ENDED") + ") - Final Standings");
+                    System.out.println("================================================================");
+                    printLeaderboardTable(msg.getBody());
+                    System.out.println("================================================================");
+                    break;
+                }
+                default:
+                    System.out.println("[SERVER " + type + "] " + msg.getHeaderOrDefault("message", msg.getBody()));
+                    break;
+            }
+            if (awaitingMenuInput) {
+                System.out.print("Select option: ");
+                System.out.flush();
+            }
+        }
+    }
+
+    private Message sendRequest(OutputStream out, Message.Builder builder) throws IOException {
+        String reqId = Long.toString(reqSequence.getAndIncrement());
+        Message request = builder.header("reqid", reqId).build();
+        CompletableFuture<Message> future = new CompletableFuture<>();
+        pendingRequests.put(reqId, future);
+        try {
+            MessageCodec.writeMessage(out, request);
+            return future.get(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted waiting for response", e);
+        } catch (TimeoutException e) {
+            throw new IOException("Timed out waiting for server response to " + request.getType(), e);
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof IOException) {
+                throw (IOException) cause;
+            }
+            throw new IOException("Request failed: " + cause.getMessage(), cause);
+        } finally {
+            pendingRequests.remove(reqId, future);
+        }
+    }
+
+    private String loginFlow(Scanner scanner, OutputStream out) throws IOException {
         while (true) {
-            System.out.print("Enter username: ");
+            synchronized (consoleLock) {
+                System.out.print("Enter username: ");
+                System.out.flush();
+            }
             if (!scanner.hasNextLine()) {
                 return null;
             }
             String username = scanner.nextLine().trim();
-            MessageCodec.writeMessage(out, Message.builder(Protocol.TYPE_LOGIN)
-                    .header("username", username)
-                    .build());
+            Message reply = sendRequest(out, Message.builder(Protocol.TYPE_LOGIN)
+                    .header("username", username));
 
-            Message reply = readRequired(in);
             if (Protocol.TYPE_OK.equals(reply.getType())) {
                 String acceptedUser = reply.getHeaderOrDefault("username", username);
-                System.out.println(reply.getHeaderOrDefault("message", "Logged in."));
+                synchronized (consoleLock) {
+                    System.out.println(reply.getHeaderOrDefault("message", "Logged in."));
+                }
                 return acceptedUser;
             }
-            System.out.println("Login failed: " + reply.getHeaderOrDefault("message", "Unknown error"));
-        }
-    }
-
-    private static void printMenu(String username) {
-        System.out.println();
-        System.out.println("=== CodeJudge Client (Stage 1) ===");
-        System.out.println("User: " + username);
-        System.out.println("1. List problems");
-        System.out.println("2. View problem statement");
-        System.out.println("3. Submit solution (C or Java)");
-        System.out.println("4. Exit");
-        System.out.print("Select option: ");
-    }
-
-    private static void listProblems(InputStream in, OutputStream out) throws IOException {
-        MessageCodec.writeMessage(out, Message.builder(Protocol.TYPE_LIST_PROBLEMS).build());
-        Message reply = readRequired(in);
-        if (Protocol.TYPE_ERROR.equals(reply.getType())) {
-            System.out.println("Error: " + reply.getHeaderOrDefault("message", "Unknown error"));
-            return;
-        }
-        String body = reply.getBody();
-        if (body.isEmpty()) {
-            System.out.println("No problems available.");
-            return;
-        }
-        System.out.println();
-        System.out.println("Available Problems:");
-        System.out.printf("%-8s %-28s %-14s %-10s%n", "ID", "Title", "Time Limit", "Tests");
-        System.out.println("----------------------------------------------------------------");
-        for (String line : body.split("\n")) {
-            if (line.trim().isEmpty()) {
-                continue;
+            synchronized (consoleLock) {
+                System.out.println("Login failed: " + reply.getHeaderOrDefault("message", "Unknown error"));
             }
-            String[] parts = line.split("\t", -1);
-            String id = parts.length > 0 ? parts[0] : "?";
-            String title = parts.length > 1 ? parts[1] : "";
-            String timeMs = parts.length > 2 ? parts[2] + " ms" : "";
-            String tests = parts.length > 3 ? parts[3] : "";
-            System.out.printf("%-8s %-28s %-14s %-10s%n", id, title, timeMs, tests);
         }
     }
 
-    private static void viewProblem(Scanner scanner, InputStream in, OutputStream out) throws IOException {
-        System.out.print("Problem ID: ");
+    private void printMenu(String username) {
+        synchronized (consoleLock) {
+            System.out.println();
+            System.out.println("=== CodeJudge Client ===");
+            System.out.println("User: " + username + " | Contest: " + contestSummary);
+            System.out.println("1. List problems");
+            System.out.println("2. View problem statement");
+            System.out.println("3. Submit solution (C or Java)");
+            System.out.println("4. View leaderboard");
+            System.out.println("5. Exit");
+            System.out.print("Select option: ");
+            System.out.flush();
+        }
+    }
+
+    private void listProblems(OutputStream out) throws IOException {
+        Message reply = sendRequest(out, Message.builder(Protocol.TYPE_LIST_PROBLEMS));
+        synchronized (consoleLock) {
+            if (Protocol.TYPE_ERROR.equals(reply.getType())) {
+                System.out.println("Error: " + reply.getHeaderOrDefault("message", "Unknown error"));
+                return;
+            }
+            String body = reply.getBody();
+            if (body.isEmpty()) {
+                System.out.println("No problems available.");
+                return;
+            }
+            System.out.println();
+            System.out.println("Available Problems:");
+            System.out.printf("%-8s %-28s %-14s %-10s%n", "ID", "Title", "Time Limit", "Tests");
+            System.out.println("----------------------------------------------------------------");
+            for (String line : body.split("\n")) {
+                if (line.trim().isEmpty()) {
+                    continue;
+                }
+                String[] parts = line.split("\t", -1);
+                String id = parts.length > 0 ? parts[0] : "?";
+                String title = parts.length > 1 ? parts[1] : "";
+                String timeMs = parts.length > 2 ? parts[2] + " ms" : "";
+                String tests = parts.length > 3 ? parts[3] : "";
+                System.out.printf("%-8s %-28s %-14s %-10s%n", id, title, timeMs, tests);
+            }
+        }
+    }
+
+    private void viewProblem(Scanner scanner, OutputStream out) throws IOException {
+        synchronized (consoleLock) {
+            System.out.print("Problem ID: ");
+            System.out.flush();
+        }
         if (!scanner.hasNextLine()) {
             return;
         }
         String problemId = scanner.nextLine().trim();
-        MessageCodec.writeMessage(out, Message.builder(Protocol.TYPE_GET_PROBLEM)
-                .header("problem", problemId)
-                .build());
+        Message reply = sendRequest(out, Message.builder(Protocol.TYPE_GET_PROBLEM)
+                .header("problem", problemId));
 
-        Message reply = readRequired(in);
-        if (Protocol.TYPE_ERROR.equals(reply.getType())) {
-            System.out.println("Error: " + reply.getHeaderOrDefault("message", "Unknown error"));
-            return;
+        synchronized (consoleLock) {
+            if (Protocol.TYPE_ERROR.equals(reply.getType())) {
+                System.out.println("Error: " + reply.getHeaderOrDefault("message", "Unknown error"));
+                return;
+            }
+            System.out.println();
+            System.out.println("----------------------------------------------------------------");
+            System.out.println("[" + reply.getHeader("id") + "] " + reply.getHeader("title")
+                    + " | Time Limit: " + reply.getHeader("timelimitms") + " ms"
+                    + " | Hidden Tests: " + reply.getHeader("tests"));
+            System.out.println("----------------------------------------------------------------");
+            System.out.println(reply.getBody());
+            System.out.println("----------------------------------------------------------------");
         }
-        System.out.println();
-        System.out.println("----------------------------------------------------------------");
-        System.out.println("[" + reply.getHeader("id") + "] " + reply.getHeader("title")
-                + " | Time Limit: " + reply.getHeader("timelimitms") + " ms"
-                + " | Hidden Tests: " + reply.getHeader("tests"));
-        System.out.println("----------------------------------------------------------------");
-        System.out.println(reply.getBody());
-        System.out.println("----------------------------------------------------------------");
     }
 
-    private static void submitSolution(Scanner scanner, InputStream in, OutputStream out) throws IOException {
-        System.out.print("Problem ID: ");
+    private void submitSolution(Scanner scanner, OutputStream out) throws IOException {
+        synchronized (consoleLock) {
+            System.out.print("Problem ID: ");
+            System.out.flush();
+        }
         if (!scanner.hasNextLine()) {
             return;
         }
         String problemId = scanner.nextLine().trim();
 
-        System.out.print("Source file path (.c or .java): ");
+        synchronized (consoleLock) {
+            System.out.print("Source file path (.c or .java): ");
+            System.out.flush();
+        }
         if (!scanner.hasNextLine()) {
             return;
         }
         String rawPath = stripQuotes(scanner.nextLine().trim());
         if (rawPath.isEmpty()) {
-            System.out.println("Cancelled: empty file path.");
+            synchronized (consoleLock) {
+                System.out.println("Cancelled: empty file path.");
+            }
             return;
         }
 
         Path filePath = Path.of(rawPath);
         if (!Files.isRegularFile(filePath)) {
-            System.out.println("File not found: " + filePath.toAbsolutePath());
+            synchronized (consoleLock) {
+                System.out.println("File not found: " + filePath.toAbsolutePath());
+            }
             return;
         }
 
         String fileName = filePath.getFileName().toString();
         String detectedLang = detectLanguage(fileName);
-        if (detectedLang != null) {
-            System.out.print("Language (c/java) [" + detectedLang + "]: ");
-        } else {
-            System.out.print("Language (c/java): ");
+        synchronized (consoleLock) {
+            if (detectedLang != null) {
+                System.out.print("Language (c/java) [" + detectedLang + "]: ");
+            } else {
+                System.out.print("Language (c/java): ");
+            }
+            System.out.flush();
         }
         if (!scanner.hasNextLine()) {
             return;
@@ -195,63 +362,147 @@ public final class CodeJudgeClient {
         String langInput = scanner.nextLine().trim().toLowerCase(Locale.ROOT);
         String language = langInput.isEmpty() && detectedLang != null ? detectedLang : langInput;
         if (!"c".equals(language) && !"java".equals(language)) {
-            System.out.println("Unsupported language '" + language + "'. Use 'c' or 'java'.");
+            synchronized (consoleLock) {
+                System.out.println("Unsupported language '" + language + "'. Use 'c' or 'java'.");
+            }
             return;
         }
 
         String sourceCode = Files.readString(filePath, StandardCharsets.UTF_8);
-        System.out.println("Submitting " + fileName + " (" + language + ") to problem " + problemId + "...");
+        synchronized (consoleLock) {
+            System.out.println("Submitting " + fileName + " (" + language + ") to problem " + problemId + "...");
+        }
 
-        MessageCodec.writeMessage(out, Message.builder(Protocol.TYPE_SUBMIT)
+        Message reply = sendRequest(out, Message.builder(Protocol.TYPE_SUBMIT)
                 .header("problem", problemId)
                 .header("language", language)
                 .header("filename", fileName)
-                .body(sourceCode)
-                .build());
+                .body(sourceCode));
 
-        Message reply = readRequired(in);
-        if (Protocol.TYPE_ERROR.equals(reply.getType())) {
-            System.out.println("Submission error: " + reply.getHeaderOrDefault("message", "Unknown error"));
+        synchronized (consoleLock) {
+            if (Protocol.TYPE_ERROR.equals(reply.getType())) {
+                System.out.println("Submission error: " + reply.getHeaderOrDefault("message", "Unknown error"));
+                return;
+            }
+
+            String verdictCode = reply.getHeaderOrDefault("verdict", "?");
+            String verdictDesc = verdictCode;
+            try {
+                verdictDesc = Verdict.valueOf(verdictCode).getDescription();
+            } catch (IllegalArgumentException ignored) {
+            }
+
+            System.out.println();
+            System.out.println("=== Evaluation Result ===");
+            System.out.println("Submission ID : " + reply.getHeaderOrDefault("submissionid", "-"));
+            System.out.println("Problem       : " + reply.getHeaderOrDefault("problem", "-"));
+            System.out.println("Language      : " + reply.getHeaderOrDefault("language", "-"));
+            System.out.println("Verdict       : " + verdictCode + " (" + verdictDesc + ")");
+            System.out.println("Tests Passed  : " + reply.getHeaderOrDefault("passed", "0")
+                    + "/" + reply.getHeaderOrDefault("total", "0"));
+            System.out.println("Max Time      : " + reply.getHeaderOrDefault("timems", "0") + " ms");
+            System.out.println("Details       : " + reply.getHeaderOrDefault("details", ""));
+            if (!reply.getBody().isEmpty()) {
+                System.out.println("--- Compiler / Runtime Diagnostics ---");
+                System.out.println(reply.getBody().trim());
+            }
+        }
+    }
+
+    private void viewLeaderboard(OutputStream out) throws IOException {
+        Message reply = sendRequest(out, Message.builder(Protocol.TYPE_GET_LEADERBOARD));
+        synchronized (consoleLock) {
+            if (Protocol.TYPE_ERROR.equals(reply.getType())) {
+                System.out.println("Error: " + reply.getHeaderOrDefault("message", "Unknown error"));
+                return;
+            }
+            System.out.println();
+            printLeaderboardBlock("=== Leaderboard ===", reply);
+        }
+    }
+
+    private void printLeaderboardBlock(String heading, Message msg) {
+        String status = msg.getHeaderOrDefault("status", "UNKNOWN");
+        boolean frozen = Boolean.parseBoolean(msg.getHeaderOrDefault("frozen", "false"));
+        long remSec = parseLongOrZero(msg.getHeader("remainingsec"));
+
+        if ("RUNNING".equals(status) || "FROZEN".equals(status)) {
+            contestSummary = status + " (" + formatSeconds(remSec) + " left)";
+        } else {
+            contestSummary = status;
+        }
+
+        if ("NOT_STARTED".equals(status)) {
+            System.out.println(heading + " Contest has not started yet.");
             return;
         }
 
-        String verdictCode = reply.getHeaderOrDefault("verdict", "?");
-        String verdictDesc = verdictCode;
+        StringBuilder title = new StringBuilder();
+        title.append(heading)
+                .append(" Contest #").append(msg.getHeaderOrDefault("contestid", "?"))
+                .append(" | Status: ").append(status);
+        if ("RUNNING".equals(status) || "FROZEN".equals(status)) {
+            title.append(" | Remaining: ").append(formatSeconds(remSec));
+        }
+        if (frozen) {
+            title.append(" [FROZEN: showing your own new results only]");
+        }
+        System.out.println(title);
+        printLeaderboardTable(msg.getBody());
+    }
+
+    private static void printLeaderboardTable(String body) {
+        if (body == null || body.trim().isEmpty()) {
+            System.out.println("(No contest submissions recorded yet)");
+            return;
+        }
+        System.out.printf("%-6s %-18s %-8s %-12s %s%n", "Rank", "User", "Solved", "Penalty(m)", "Problems");
+        System.out.println("----------------------------------------------------------------------");
+        for (String line : body.split("\n")) {
+            if (line.trim().isEmpty()) {
+                continue;
+            }
+            String[] parts = line.split("\t", -1);
+            String rank = parts.length > 0 ? parts[0] : "-";
+            String user = parts.length > 1 ? parts[1] : "-";
+            String solved = parts.length > 2 ? parts[2] : "0";
+            String penalty = parts.length > 3 ? parts[3] : "0";
+            String problems = parts.length > 4 ? parts[4] : "-";
+            System.out.printf("%-6s %-18s %-8s %-12s %s%n", rank, user, solved, penalty, problems);
+        }
+    }
+
+    private void sendQuit(OutputStream out) {
+        closing = true;
         try {
-            verdictDesc = Verdict.valueOf(verdictCode).getDescription();
-        } catch (IllegalArgumentException ignored) {
-        }
-
-        System.out.println();
-        System.out.println("=== Evaluation Result ===");
-        System.out.println("Submission ID : " + reply.getHeaderOrDefault("submissionid", "-"));
-        System.out.println("Problem       : " + reply.getHeaderOrDefault("problem", "-"));
-        System.out.println("Language      : " + reply.getHeaderOrDefault("language", "-"));
-        System.out.println("Verdict       : " + verdictCode + " (" + verdictDesc + ")");
-        System.out.println("Tests Passed  : " + reply.getHeaderOrDefault("passed", "0")
-                + "/" + reply.getHeaderOrDefault("total", "0"));
-        System.out.println("Max Time      : " + reply.getHeaderOrDefault("timems", "0") + " ms");
-        System.out.println("Details       : " + reply.getHeaderOrDefault("details", ""));
-        if (!reply.getBody().isEmpty()) {
-            System.out.println("--- Compiler / Runtime Diagnostics ---");
-            System.out.println(reply.getBody().trim());
+            Message reply = sendRequest(out, Message.builder(Protocol.TYPE_QUIT));
+            synchronized (consoleLock) {
+                System.out.println(reply.getHeaderOrDefault("message", "Disconnected."));
+            }
+        } catch (IOException ignored) {
         }
     }
 
-    private static void sendQuit(InputStream in, OutputStream out) throws IOException {
-        MessageCodec.writeMessage(out, Message.builder(Protocol.TYPE_QUIT).build());
-        Message reply = MessageCodec.readMessage(in);
-        if (reply != null && Protocol.TYPE_OK.equals(reply.getType())) {
-            System.out.println(reply.getHeaderOrDefault("message", "Disconnected."));
+    private static long parseLongOrZero(String value) {
+        if (value == null || value.isEmpty()) {
+            return 0L;
+        }
+        try {
+            return Long.parseLong(value.trim());
+        } catch (NumberFormatException e) {
+            return 0L;
         }
     }
 
-    private static Message readRequired(InputStream in) throws IOException {
-        Message msg = MessageCodec.readMessage(in);
-        if (msg == null) {
-            throw new IOException("Server closed connection unexpectedly");
+    private static String formatSeconds(long totalSeconds) {
+        long clamped = Math.max(0L, totalSeconds);
+        long hours = clamped / 3600L;
+        long mins = (clamped % 3600L) / 60L;
+        long secs = clamped % 60L;
+        if (hours > 0) {
+            return String.format("%02d:%02d:%02d", hours, mins, secs);
         }
-        return msg;
+        return String.format("%02d:%02d", mins, secs);
     }
 
     private static String detectLanguage(String fileName) {

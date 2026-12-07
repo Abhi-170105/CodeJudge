@@ -4,6 +4,8 @@ import codejudge.common.Message;
 import codejudge.common.MessageCodec;
 import codejudge.common.ProblemInfo;
 import codejudge.common.Protocol;
+import codejudge.server.ContestManager.SubmissionContext;
+import codejudge.server.PlagiarismDetector.FlaggedPair;
 import codejudge.server.ProblemRepository.LoadedProblem;
 import codejudge.server.SubmissionJudge.JudgeResult;
 
@@ -29,6 +31,7 @@ public final class ClientHandler implements Runnable {
     private final Socket socket;
     private final ProblemRepository problemRepository;
     private final SubmissionJudge submissionJudge;
+    private final ContestManager contestManager;
     private final Set<ClientHandler> activeClients;
     private final OutputStream out;
     private final InputStream in;
@@ -40,12 +43,14 @@ public final class ClientHandler implements Runnable {
             Socket socket,
             ProblemRepository problemRepository,
             SubmissionJudge submissionJudge,
+            ContestManager contestManager,
             Set<ClientHandler> activeClients
     ) throws IOException {
         this.clientId = clientId;
         this.socket = socket;
         this.problemRepository = problemRepository;
         this.submissionJudge = submissionJudge;
+        this.contestManager = contestManager;
         this.activeClients = activeClients;
         this.in = new BufferedInputStream(socket.getInputStream());
         this.out = new BufferedOutputStream(socket.getOutputStream());
@@ -55,8 +60,19 @@ public final class ClientHandler implements Runnable {
         MessageCodec.writeMessage(out, message);
     }
 
+    public boolean isLoggedIn() {
+        return username != null;
+    }
+
     public String getUsername() {
         return username;
+    }
+
+    public void closeQuietly() {
+        try {
+            socket.close();
+        } catch (IOException ignored) {
+        }
     }
 
     @Override
@@ -94,7 +110,7 @@ public final class ClientHandler implements Runnable {
                 handleLogin(req);
                 return true;
             case Protocol.TYPE_LIST_PROBLEMS:
-                handleListProblems();
+                handleListProblems(req);
                 return true;
             case Protocol.TYPE_GET_PROBLEM:
                 handleGetProblem(req);
@@ -102,13 +118,15 @@ public final class ClientHandler implements Runnable {
             case Protocol.TYPE_SUBMIT:
                 handleSubmit(req);
                 return true;
+            case Protocol.TYPE_GET_LEADERBOARD:
+                handleGetLeaderboard(req);
+                return true;
             case Protocol.TYPE_QUIT:
-                send(Message.builder(Protocol.TYPE_OK)
-                        .header("message", "Goodbye")
-                        .build());
+                sendReply(req, Message.builder(Protocol.TYPE_OK)
+                        .header("message", "Goodbye"));
                 return false;
             default:
-                sendError("Unknown command: " + type);
+                sendError(req, "Unknown command: " + type);
                 return true;
         }
     }
@@ -116,18 +134,22 @@ public final class ClientHandler implements Runnable {
     private void handleLogin(Message req) throws IOException {
         String candidate = req.getHeader("username");
         if (candidate == null || !USERNAME_PATTERN.matcher(candidate).matches()) {
-            sendError("Invalid username. Use 1-32 characters from [A-Za-z0-9_.-]");
+            sendError(req, "Invalid username. Use 1-32 characters from [A-Za-z0-9_.-]");
             return;
         }
+        sendReply(req, Message.builder(Protocol.TYPE_OK)
+                .header("username", candidate)
+                .header("message", "Logged in as " + candidate));
         this.username = candidate;
         System.out.println("[Server] Client #" + clientId + " logged in as '" + candidate + "'");
-        send(Message.builder(Protocol.TYPE_OK)
-                .header("username", candidate)
-                .header("message", "Logged in as " + candidate)
-                .build());
+
+        Optional<Message> activeTimer = contestManager.getCurrentTimerMessage();
+        if (activeTimer.isPresent()) {
+            send(activeTimer.get());
+        }
     }
 
-    private void handleListProblems() throws IOException {
+    private void handleListProblems(Message req) throws IOException {
         List<ProblemInfo> list = problemRepository.listProblems();
         StringBuilder body = new StringBuilder();
         for (int i = 0; i < list.size(); i++) {
@@ -140,36 +162,39 @@ public final class ClientHandler implements Runnable {
                     .append(p.getTimeLimitMs()).append('\t')
                     .append(p.getTestCount());
         }
-        send(Message.builder(Protocol.TYPE_PROBLEMS)
+        sendReply(req, Message.builder(Protocol.TYPE_PROBLEMS)
                 .header("count", list.size())
-                .body(body.toString())
-                .build());
+                .body(body.toString()));
     }
 
     private void handleGetProblem(Message req) throws IOException {
         String problemId = req.getHeader("problem");
         if (problemId == null || problemId.isEmpty()) {
-            sendError("Missing required header: problem");
+            sendError(req, "Missing required header: problem");
             return;
         }
         Optional<LoadedProblem> found = problemRepository.findProblem(problemId);
         if (found.isEmpty()) {
-            sendError("Problem not found: " + problemId);
+            sendError(req, "Problem not found: " + problemId);
             return;
         }
         ProblemInfo info = found.get().getInfo();
-        send(Message.builder(Protocol.TYPE_PROBLEM_DETAIL)
+        sendReply(req, Message.builder(Protocol.TYPE_PROBLEM_DETAIL)
                 .header("id", info.getId())
                 .header("title", info.getTitle())
                 .header("timelimitms", info.getTimeLimitMs())
                 .header("tests", info.getTestCount())
-                .body(info.getStatement())
-                .build());
+                .body(info.getStatement()));
+    }
+
+    private void handleGetLeaderboard(Message req) throws IOException {
+        Message reply = contestManager.buildLeaderboardResponse(this.username, req.getHeader("reqid"));
+        send(reply);
     }
 
     private void handleSubmit(Message req) throws IOException {
         if (this.username == null) {
-            sendError("Not logged in. Send LOGIN first.");
+            sendError(req, "Not logged in. Send LOGIN first.");
             return;
         }
 
@@ -179,31 +204,32 @@ public final class ClientHandler implements Runnable {
         String sourceCode = req.getBody();
 
         if (problemId == null || problemId.isEmpty()) {
-            sendError("Missing required header: problem");
+            sendError(req, "Missing required header: problem");
             return;
         }
         Optional<LoadedProblem> problemOpt = problemRepository.findProblem(problemId);
         if (problemOpt.isEmpty()) {
-            sendError("Problem not found: " + problemId);
+            sendError(req, "Problem not found: " + problemId);
             return;
         }
 
         if (language == null || language.isEmpty()) {
-            sendError("Missing required header: language (supported: c, java)");
+            sendError(req, "Missing required header: language (supported: c, java)");
             return;
         }
         String normalizedLang = language.trim().toLowerCase(Locale.ROOT);
         if (!"c".equals(normalizedLang) && !"java".equals(normalizedLang)) {
-            sendError("Unsupported language '" + language + "'. Supported: c, java");
+            sendError(req, "Unsupported language '" + language + "'. Supported: c, java");
             return;
         }
 
         if (sourceCode == null || sourceCode.trim().isEmpty()) {
-            sendError("Submission source code is empty");
+            sendError(req, "Submission source code is empty");
             return;
         }
 
         LoadedProblem problem = problemOpt.get();
+        SubmissionContext contestCtx = contestManager.captureSubmissionStart();
         System.out.println("[Server] Evaluating submission from '" + username
                 + "' for problem " + problem.getInfo().getId() + " (" + normalizedLang + ")");
 
@@ -211,9 +237,16 @@ public final class ClientHandler implements Runnable {
 
         System.out.println("[Server] Submission " + result.getSubmissionId()
                 + " (" + username + ", problem " + problem.getInfo().getId() + "): "
-                + result.getVerdict() + " - " + result.getDetails());
+                + result.getVerdict() + " - " + result.getDetails()
+                + (result.getPlagiarismReport().isFlagged() ? " [FLAGGED]" : ""));
 
-        send(Message.builder(Protocol.TYPE_VERDICT)
+        if (result.getPlagiarismReport().isFlagged()) {
+            for (FlaggedPair fp : result.getPlagiarismReport().getMatches()) {
+                System.out.println("[Server] [PLAGIARISM FLAGGED] " + fp.toLogLine());
+            }
+        }
+
+        sendReply(req, Message.builder(Protocol.TYPE_VERDICT)
                 .header("submissionid", result.getSubmissionId())
                 .header("problem", problem.getInfo().getId())
                 .header("language", normalizedLang)
@@ -222,13 +255,21 @@ public final class ClientHandler implements Runnable {
                 .header("total", result.getTotalTests())
                 .header("timems", result.getTimeMs())
                 .header("details", result.getDetails())
-                .body(result.getDiagnostics())
-                .build());
+                .body(result.getDiagnostics()));
+
+        contestManager.recordVerdict(contestCtx, username, problem.getInfo().getId(), result.getVerdict());
     }
 
-    private void sendError(String message) throws IOException {
-        send(Message.builder(Protocol.TYPE_ERROR)
-                .header("message", message)
-                .build());
+    private void sendReply(Message req, Message.Builder builder) throws IOException {
+        String reqId = req.getHeader("reqid");
+        if (reqId != null && !reqId.isEmpty()) {
+            builder.header("reqid", reqId);
+        }
+        send(builder.build());
+    }
+
+    private void sendError(Message req, String message) throws IOException {
+        sendReply(req, Message.builder(Protocol.TYPE_ERROR)
+                .header("message", message));
     }
 }
