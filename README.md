@@ -1,26 +1,95 @@
 # CodeJudge
 
-Plain Java multithreaded TCP client-server code submission and auto-evaluation system (no external frameworks).
+A multithreaded TCP client-server code submission, contest management, and auto-evaluation system built in plain Java (JDK 17+, zero external frameworks).
 
-## Features (All Stages Complete)
+---
 
-- Custom length-prefixed UTF-8 text protocol over TCP (`ServerSocket` / `Socket`)
-- Multithreaded TCP server (one dedicated thread per client connection)
-- C (`gcc`) and Java (`javac` / `java`) compilation and isolated process execution with a 2-second time limit
-- Hidden test case evaluation against `problems/<id>/` with verdicts: `AC`, `WA`, `TLE`, `CE`, `RE`
+## Overview
+
+CodeJudge enables multiple contestants on localhost or across a LAN to log in, browse problem statements, submit C or Java solutions, receive real-time automated verdicts, and compete on a live ICPC-style leaderboard with contest countdowns, leaderboard freeze, and server-side plagiarism detection.
+
+### Key Capabilities
+- **Multithreaded TCP Server**: Dedicated `ClientHandler` thread per connected client over `ServerSocket` / `Socket` using a custom length-prefixed UTF-8 text protocol.
+- **Isolated Process Judge**: Compiles C (`gcc`) and Java (`javac`) submissions into isolated `submissions/sub-<n>/` workspaces and executes hidden test cases under `problems/<id>/` with a **2-second time limit** (`TLE`) and **256 MB memory limit** (`-Xmx256m` for Java; `ulimit -v` on POSIX and live RSS monitoring on Windows/Linux for C -> `MLE`).
+- **Verdicts**: `AC`, `WA`, `TLE`, `MLE`, `CE`, `RE`.
 - **Contest Mode & Live Leaderboard**:
-  - Server admin console thread supporting `start <minutes>`, `status`, `stop`, `plagiarism`, and `help`
-  - Periodic `TIMER` countdown broadcast to all logged-in clients every 10 seconds
-  - ICPC-style live `LEADERBOARD` pushed after every verdict during a running contest (ranked by problems solved, then penalty minutes: elapsed minutes to AC + 5 minutes per wrong attempt `WA`/`TLE`/`RE` before AC; `CE` does not add penalty; submissions outside a running contest are still judged without affecting the leaderboard)
-  - Automatic last-5-minute leaderboard freeze (clients see frozen standings plus only their own new results)
-  - `CONTEST_END` broadcast with final unfrozen standings when time expires or admin runs `stop`
+  - Server admin console thread (`start <minutes>`, `status`, `stop`, `plagiarism`, `shutdown`, `help`).
+  - `TIMER` countdown broadcast to all logged-in clients every 10 seconds.
+  - Live ICPC-style `LEADERBOARD` pushed after every verdict (ranked by solved count, then penalty minutes = elapsed minutes to `AC` + `5` min per wrong attempt before `AC`; `CE` adds no penalty; outside-contest submissions still get judged without affecting standings).
+  - Automatic last-5-minute leaderboard freeze (clients see frozen standings plus only their own new results).
+  - `CONTEST_END` broadcast with final unfrozen standings on expiration or `stop`.
 - **Plagiarism Detection**:
-  - Runs automatically after each submission compiles successfully
-  - Normalizes source code (strips comments and whitespace, replaces identifiers with `ID`, numeric literals with `NUM`, string/char literals with `STR`, preserving keywords and operators)
-  - Compares against all prior compiled submissions by other users for the same problem using k-gram fingerprinting (`k = 5`) and Jaccard similarity
-  - Flags matches with similarity >= 80% on the server console, in the admin `plagiarism` command, and in `logs/plagiarism.log` (never revealed to students in `VERDICT`)
-- Interactive console client with background listener thread for live async pushes and a `View leaderboard` menu option
-- Two sample problems (`problems/1/` and `problems/2/`) with 5 hidden test cases each, plus plagiarism test samples in `samples/plagiarism/`
+  - Runs automatically after each submission compiles (`CE` skipped).
+  - Strips comments/whitespace, replaces identifiers with `ID`, numeric literals with `NUM`, and string/char literals with `STR`, preserving keywords and operators.
+  - Compares 5-gram (`k = 5`) fingerprints via Jaccard similarity against previous compiled submissions by other users on the same problem; flags matches `>= 80%` on the server console, in the admin `plagiarism` command, and in `logs/plagiarism.log` (never exposed to students).
+- **Hardened & LAN-Ready**:
+  - Server prints all detected LAN IPv4 addresses on startup; clients connect via `<serverIP> <port>`.
+  - Handles disconnects mid-submit, empty files, files over 64 KB, invalid problem IDs, and broadcasts `SERVER_SHUTDOWN` to all clients before closing.
+
+---
+
+## Architecture Diagram
+
+```text
++----------------------------------+          +----------------------------------+
+|     CodeJudgeClient (LAN / Local)|          |     CodeJudgeClient (LAN / Local)|
+|  - Main thread (interactive menu)|          |  - Main thread (interactive menu)|
+|  - server-listener thread (async)|          |  - server-listener thread (async)|
++----------------+-----------------+          +----------------+-----------------+
+                 |                                             |
+                 |  TCP Socket (Length-Prefixed UTF-8 Frames)  |
+                 +----------------------+----------------------+
+                                        |
+                                        v
++-------------------------------------------------------------------------------+
+|                        CodeJudgeServer (ServerSocket)                         |
+|  - Prints LAN IP(s) on startup                                                |
+|  - Spawns 1 ClientHandler thread per connection                               |
+|  - Runs admin-console thread (start / status / stop / plagiarism / shutdown)  |
++-------+-------------------------------+-------------------------------+-------+
+        |                               |                               |
+        v                               v                               v
++---------------+             +-------------------+           +-----------------+
+| ClientHandler |             |  ContestManager   |           | ProblemRepository|
+| (per-client)  |------------>| - contest-timer   |           | problems/<id>/  |
+| - LOGIN       |             | - TIMER every 10s |           | - properties    |
+| - SUBMIT      |             | - ICPC scoring    |           | - statement.txt |
+| - GET_LB      |             | - 5m freeze view  |           | - *.in / *.out  |
++-------+-------+             +---------+---------+           +-----------------+
+        |                               |
+        v                               v (broadcasts to activeClients)
++-------------------------------------------------------------------------------+
+|                              SubmissionJudge                                  |
+|  1. Write isolated source in submissions/sub-<n>/ (max 64 KB, strip UTF-8 BOM)|
+|  2. Compile: gcc -O2 -std=c11 ... -lm   |   javac -encoding UTF-8 -d . ...    |
+|  3. On compile success -> PlagiarismDetector (k=5 Jaccard >= 80% -> log/flag) |
+|  4. Run each hidden test in separate Process (2s TLE, 256 MB -Xmx/RSS MLE)    |
++-------------------------------------------------------------------------------+
+```
+
+---
+
+## Project Structure
+
+```text
+CodeJudge/
+├── build.bat                         # Windows build script (compiles src/ -> out/)
+├── run-server.bat                    # Windows server launcher
+├── run-client.bat                    # Windows client launcher
+├── problems/
+│   ├── 1/                            # Problem 1: Sum of Array (5 hidden tests)
+│   ├── 2/                            # Problem 2: Balanced Brackets (5 hidden tests)
+│   └── 3/                            # Problem 3: Reverse Words (5 hidden tests)
+├── samples/
+│   └── plagiarism/                   # Problem 1 samples: Original, RenamedCopy, DifferentSolution
+├── logs/
+│   └── plagiarism.log                # Created automatically on first flagged match
+└── src/codejudge/
+    ├── common/                       # Message, MessageCodec, Protocol, Verdict, ProblemInfo
+    ├── server/                       # CodeJudgeServer, ClientHandler, ContestManager,
+    │                                 # ProblemRepository, SubmissionJudge, PlagiarismDetector
+    └── client/                       # CodeJudgeClient
+```
 
 ---
 
@@ -31,9 +100,32 @@ Plain Java multithreaded TCP client-server code submission and auto-evaluation s
 
 ---
 
-## Build & Run
+## How to Run
 
-### 1. Compile
+### Option A: Windows Batch Scripts
+
+1. **Build**:
+   ```bat
+   build.bat
+   ```
+2. **Start the Server** (Terminal 1):
+   ```bat
+   run-server.bat
+   ```
+   Optional custom port/problems folder: `run-server.bat 9090 problems`.
+   On startup, the server prints its LAN IP addresses and the exact remote client command.
+3. **Start a Client** (Terminal 2, or another machine on the same LAN):
+   ```bat
+   run-client.bat
+   ```
+   Or connect to a remote machine:
+   ```bat
+   run-client.bat <serverIP> <port>
+   ```
+
+### Option B: Manual `javac` / `java` Commands
+
+#### Compile
 
 Windows (PowerShell):
 ```powershell
@@ -48,68 +140,58 @@ mkdir -p out
 javac -encoding UTF-8 -d out $(find src -name "*.java")
 ```
 
-### 2. Start the Server
+#### Run Server
 
 ```bash
 java -cp out codejudge.server.CodeJudgeServer [port] [problemsDir]
 ```
 Defaults: `port = 9090`, `problemsDir = problems`.
 
-#### Server Admin Console Commands
-
-Once running, type commands directly in the server terminal:
-- `start <minutes>`: Starts a contest for `<minutes>` minutes (e.g., `start 10`, `start 30`, or fractional `start 0.5`). Broadcasts `TIMER` every 10 seconds and freezes the leaderboard during the last 5 minutes.
-- `status`: Prints contest ID, state (`NOT_STARTED`, `RUNNING`, `FROZEN`, `ENDED`), remaining time, connected client count, and current standings.
-- `stop`: Stops an active contest early and broadcasts `CONTEST_END` with final unfrozen standings.
-- `plagiarism`: Lists all flagged plagiarism pairs detected so far (also persisted in `logs/plagiarism.log`).
-- `help`: Displays available admin commands.
-
-### 3. Start a Client (in another terminal)
+#### Run Client (Local or Remote Machine)
 
 ```bash
-java -cp out codejudge.client.CodeJudgeClient [host] [port]
+java -cp out codejudge.client.CodeJudgeClient <serverIP> <port>
 ```
-Defaults: `host = localhost`, `port = 9090`.
+Defaults when omitted: `localhost` and `9090`.
 
-Client menu options:
-1. List problems
-2. View problem statement
-3. Submit solution (C or Java)
-4. View leaderboard
-5. Exit
+### Server Admin Console Commands
 
-While waiting at the menu or while a submission is being judged, the client's background listener thread immediately prints incoming `TIMER`, `LEADERBOARD`, and `CONTEST_END` pushes.
+Type commands directly into the server terminal:
+- `start <minutes>`: Starts a contest for `<minutes>` (e.g., `start 10`, `start 30`, `start 0.5`). Broadcasts `TIMER` every 10 seconds and freezes the leaderboard during the last 5 minutes.
+- `status`: Prints contest ID, state (`NOT_STARTED`, `RUNNING`, `FROZEN`, `ENDED`), remaining time, connected client count, and current standings.
+- `stop`: Stops an active contest early and broadcasts `CONTEST_END` with final unfrozen standings.
+- `plagiarism`: Lists all flagged plagiarism pairs detected so far (also appended to `logs/plagiarism.log`).
+- `shutdown` (or `exit`): Broadcasts `SERVER_SHUTDOWN` to all connected clients and stops the server cleanly.
+- `help`: Prints available admin commands.
+
+### Client Console Menu
+
+1. `List problems`
+2. `View problem statement`
+3. `Submit solution (C or Java)` (enforces non-empty file <= 64 KB)
+4. `View leaderboard`
+5. `Exit`
 
 ---
 
-## Sample Problems
+## Sample Problems & Test Files
 
-| ID | Title | Time Limit | Hidden Tests |
-|----|-------|------------|--------------|
-| `1` | Sum of Array | 2000 ms | 5 (`problems/1/1.in` .. `5.in`) |
-| `2` | Balanced Brackets | 2000 ms | 5 (`problems/2/1.in` .. `5.in`) |
+| ID | Title | Time Limit | Memory Limit | Hidden Tests |
+|----|-------|------------|--------------|--------------|
+| `1` | Sum of Array | 2000 ms | 256 MB | 5 (`problems/1/1.in` .. `5.in`) |
+| `2` | Balanced Brackets | 2000 ms | 256 MB | 5 (`problems/2/1.in` .. `5.in`) |
+| `3` | Reverse Words | 2000 ms | 256 MB | 5 (`problems/3/1.in` .. `5.in`) |
 
-### Problem Directory Layout (`problems/<id>/`)
+### Plagiarism Samples (`samples/plagiarism/`)
 
-```text
-problems/1/
-├── problem.properties   # Optional: id, title, timeLimitMs (default 2000)
-├── statement.txt        # Problem description and sample I/O
-├── 1.in / 1.out         # Hidden test case 1
-├── ...
-└── 5.in / 5.out         # Hidden test case 5
-```
-
-### Plagiarism Sample Files (`samples/plagiarism/`)
-
-Test files targeting Problem 1 (`Sum of Array`):
+Files targeting Problem 1 (`Sum of Array`):
 - `samples/plagiarism/Original.java`: Reference `AC` solution.
-- `samples/plagiarism/RenamedCopy.java`: Copy of `Original.java` with renamed identifiers, changed comments, and altered whitespace (flags >= 80% when submitted by a different user).
-- `samples/plagiarism/DifferentSolution.java`: Genuinely different `AC` implementation using a buffered byte parser (does not flag).
+- `samples/plagiarism/RenamedCopy.java`: Variable/method/class-renamed copy (flags `>= 80%` when submitted by a different user).
+- `samples/plagiarism/DifferentSolution.java`: Distinct `AC` solution using a buffered byte parser (does not flag).
 
 ---
 
-## Custom Text Protocol Format
+## Protocol Specification
 
 ### Wire Framing
 
@@ -123,157 +205,61 @@ Every message in both directions is length-prefixed over the TCP byte stream:
 - `\n`: Single LF byte (`0x0A`).
 - `<utf8PayloadBytes>`: Exact `<utf8ByteLength>` bytes of UTF-8 text.
 
-### Message Payload Structure
+### Payload Structure
 
 ```text
 <TYPE>
 <header-key-1>: <value-1>
 <header-key-2>: <value-2>
 
-<optional UTF-8 body (verbatim; e.g., source code or problem statement)>
+<optional UTF-8 body (verbatim)>
 ```
 
 - Line 1 is the uppercase message `TYPE`.
 - Subsequent non-empty lines until the first blank line are `key: value` headers (case-insensitive keys).
 - Everything after the single blank separator line is the verbatim `body` (omitted when empty).
-- Optional request correlation: any client request may include `reqid: <id>`. The server echoes `reqid: <id>` on the direct reply so clients can distinguish command responses from asynchronous server pushes (`push: true`).
+- **Request Correlation**: Client requests may include `reqid: <id>`. The server echoes `reqid: <id>` on direct replies so clients can distinguish solicited responses from asynchronous pushes (`push: true`).
 
-### Client -> Server Message Types
+### Client -> Server Messages
 
-1. **`LOGIN`**
-   ```text
-   LOGIN
-   reqid: 1
-   username: alice
-   ```
-2. **`LIST_PROBLEMS`**
-   ```text
-   LIST_PROBLEMS
-   reqid: 2
-   ```
-3. **`GET_PROBLEM`**
-   ```text
-   GET_PROBLEM
-   reqid: 3
-   problem: 1
-   ```
-4. **`SUBMIT`**
-   ```text
-   SUBMIT
-   reqid: 4
-   problem: 1
-   language: java
-   filename: Main.java
+| Type | Headers | Body | Description |
+|------|---------|------|-------------|
+| `LOGIN` | `username`, optional `reqid` | - | Authenticates session (`[A-Za-z0-9_.-]{1,32}`) |
+| `LIST_PROBLEMS` | optional `reqid` | - | Requests problem catalog |
+| `GET_PROBLEM` | `problem`, optional `reqid` | - | Requests full statement and limits for `<id>` |
+| `SUBMIT` | `problem`, `language` (`c` \| `java`), optional `filename`, optional `reqid` | Source code (<= 64 KB UTF-8, non-empty) | Submits solution for compilation & judging |
+| `GET_LEADERBOARD` | optional `reqid` | - | Requests current leaderboard snapshot |
+| `QUIT` | optional `reqid` | - | Cleanly closes client session |
 
-   import java.util.*;
-   public class Main {
-       public static void main(String[] args) { ... }
-   }
-   ```
-   Supported `language` values: `c`, `java`.
-5. **`GET_LEADERBOARD`**
-   ```text
-   GET_LEADERBOARD
-   reqid: 5
-   ```
-6. **`QUIT`**
-   ```text
-   QUIT
-   reqid: 6
-   ```
-
-### Server -> Client Message Types
+### Server -> Client Messages
 
 #### Direct Replies (echo `reqid` if supplied)
 
-1. **`OK`**
-   ```text
-   OK
-   reqid: 1
-   username: alice
-   message: Logged in as alice
-   ```
-2. **`ERROR`**
-   ```text
-   ERROR
-   reqid: 3
-   message: Problem not found: 99
-   ```
-3. **`PROBLEMS`** (tab-separated rows in body: `id\ttitle\ttimeLimitMs\ttestCount`)
-   ```text
-   PROBLEMS
-   reqid: 2
-   count: 2
-
-   1	Sum of Array	2000	5
-   2	Balanced Brackets	2000	5
-   ```
-4. **`PROBLEM_DETAIL`**
-   ```text
-   PROBLEM_DETAIL
-   reqid: 3
-   id: 1
-   title: Sum of Array
-   timelimitms: 2000
-   tests: 5
-
-   <statement.txt contents>
-   ```
-5. **`VERDICT`**
-   ```text
-   VERDICT
-   reqid: 4
-   submissionid: sub-1
-   problem: 1
-   language: java
-   verdict: AC
-   passed: 5
-   total: 5
-   timems: 112
-   details: All 5 test cases passed
-
-   <optional compiler or runtime diagnostics>
-   ```
-   Verdict codes: `AC`, `WA`, `TLE` (2s per test case), `CE`, `RE`.
-6. **`LEADERBOARD`** (also sent as a push without `reqid` after contest verdicts)
-   ```text
-   LEADERBOARD
-   reqid: 5
-   contestid: 1
-   status: RUNNING
-   frozen: false
-   remainingsec: 540
-   count: 2
-
-   1	alice	1	2	1:+(2m)
-   2	bob	1	7	1:+(2m,-1)
-   ```
-   Body rows are tab-separated: `rank\tusername\tsolvedCount\tpenaltyMinutes\tproblemSummary`.
+- **`OK`**: `username`, `message`
+- **`ERROR`**: `message` (invalid username, unknown problem ID, empty source, > 64 KB submission, unauthenticated request, unsupported language)
+- **`PROBLEMS`**: `count`; body contains tab-separated rows `id\ttitle\ttimeLimitMs\ttestCount\tmemoryLimitMb`
+- **`PROBLEM_DETAIL`**: `id`, `title`, `timelimitms`, `memorylimitmb`, `tests`; body contains `statement.txt`
+- **`VERDICT`**: `submissionid`, `problem`, `language`, `verdict` (`AC` | `WA` | `TLE` | `MLE` | `CE` | `RE`), `passed`, `total`, `timems`, `details`; body contains compiler/runtime diagnostics if any (never includes plagiarism flags)
+- **`LEADERBOARD`** (when solicited via `GET_LEADERBOARD`): `contestid`, `status` (`NOT_STARTED` | `RUNNING` | `FROZEN` | `ENDED`), `frozen`, `remainingsec`, `count`; body contains tab-separated rows `rank\tusername\tsolvedCount\tpenaltyMinutes\tproblemSummary`
 
 #### Asynchronous Server Pushes (`push: true`, no `reqid`)
 
-1. **`TIMER`** (pushed on contest start, login during an active contest, and every 10 seconds while running)
-   ```text
-   TIMER
-   push: true
-   contestid: 1
-   status: RUNNING
-   remainingsec: 590
-   durationsec: 600
-   frozen: false
-   ```
-   When within the last 5 minutes, `status` becomes `FROZEN` and `frozen` is `true`.
-2. **`LEADERBOARD`** (pushed to all logged-in clients after every contest verdict)
-   Includes `push: true`. During freeze (`frozen: true`), each client receives frozen public standings merged with only their own post-freeze attempts/results.
-3. **`CONTEST_END`** (pushed once when contest time expires or admin runs `stop`)
-   ```text
-   CONTEST_END
-   push: true
-   contestid: 1
-   reason: TIME_UP
-   frozen: false
-   count: 2
+- **`TIMER`**: `contestid`, `status` (`RUNNING` | `FROZEN`), `remainingsec`, `durationsec`, `frozen` (sent on contest start, login during active contest, and every 10 seconds)
+- **`LEADERBOARD`**: Same headers/body as solicited `LEADERBOARD` plus `push: true` (broadcast after every contest verdict; during freeze, each client receives frozen public standings plus only their own post-freeze attempts)
+- **`CONTEST_END`**: `contestid`, `reason` (`TIME_UP` | `STOPPED`), `frozen: false`, `count`; body contains final unfrozen standings
+- **`SERVER_SHUTDOWN`**: `message` (broadcast to all connected clients when the server shuts down)
 
-   1	alice	2	12	1:+(2m) 2:+(10m)
-   2	bob	1	7	1:+(2m,-1)
-   ```
+---
+
+## Screenshots
+
+> Add screenshots after capturing your local/LAN run:
+
+- **Server Startup (LAN IPs) & Admin Console**
+  `![Server Startup and Admin Console](docs/screenshots/server-console.png)`
+- **Client Menu, Live Countdown & Verdict**
+  `![Client Menu and Evaluation Verdict](docs/screenshots/client-verdict.png)`
+- **Live & Frozen Leaderboard**
+  `![Live and Frozen Leaderboard](docs/screenshots/leaderboard.png)`
+- **Plagiarism Detection Report & `logs/plagiarism.log`**
+  `![Plagiarism Detection Report](docs/screenshots/plagiarism.png)`

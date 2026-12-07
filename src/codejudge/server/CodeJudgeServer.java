@@ -1,5 +1,6 @@
 package codejudge.server;
 
+import codejudge.common.Message;
 import codejudge.common.ProblemInfo;
 import codejudge.common.Protocol;
 
@@ -8,14 +9,22 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
+import java.net.Inet4Address;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.NetworkInterface;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Enumeration;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
@@ -30,6 +39,7 @@ public final class CodeJudgeServer {
     private final Set<ClientHandler> activeClients = ConcurrentHashMap.newKeySet();
     private final ContestManager contestManager;
     private final AtomicLong clientCounter = new AtomicLong(1);
+    private final AtomicBoolean stopped = new AtomicBoolean(false);
     private volatile ServerSocket serverSocket;
 
     public CodeJudgeServer(int port, Path problemsDir, Path submissionsDir) throws IOException {
@@ -92,22 +102,71 @@ public final class CodeJudgeServer {
         return ss != null ? ss.getLocalPort() : port;
     }
 
+    public static List<String> detectLanIpAddresses() {
+        List<String> siteLocal = new ArrayList<>();
+        List<String> otherIpv4 = new ArrayList<>();
+        try {
+            Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
+            while (interfaces != null && interfaces.hasMoreElements()) {
+                NetworkInterface nif = interfaces.nextElement();
+                if (!nif.isUp() || nif.isLoopback()) {
+                    continue;
+                }
+                Enumeration<InetAddress> addrs = nif.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    InetAddress addr = addrs.nextElement();
+                    if (addr instanceof Inet4Address
+                            && !addr.isLoopbackAddress()
+                            && !addr.isLinkLocalAddress()) {
+                        String hostAddr = addr.getHostAddress();
+                        if (addr.isSiteLocalAddress()) {
+                            siteLocal.add(hostAddr);
+                        } else {
+                            otherIpv4.add(hostAddr);
+                        }
+                    }
+                }
+            }
+        } catch (SocketException ignored) {
+        }
+        List<String> result = new ArrayList<>(siteLocal);
+        result.addAll(otherIpv4);
+        return result;
+    }
+
     public void start() throws IOException {
         try (ServerSocket ss = new ServerSocket()) {
             ss.setReuseAddress(true);
             ss.bind(new InetSocketAddress(port));
             this.serverSocket = ss;
-            System.out.println("CodeJudge Server listening on port " + ss.getLocalPort());
+            int boundPort = ss.getLocalPort();
+            System.out.println("CodeJudge Server listening on port " + boundPort);
+
+            List<String> lanIps = detectLanIpAddresses();
+            if (lanIps.isEmpty()) {
+                System.out.println("LAN IP(s): none detected (connect locally via localhost " + boundPort + ")");
+            } else {
+                System.out.println("LAN IP(s): " + String.join(", ", lanIps));
+                System.out.println("Remote client command: java -cp out codejudge.client.CodeJudgeClient "
+                        + lanIps.get(0) + " " + boundPort);
+            }
+
             System.out.println("Loaded " + problemRepository.listProblems().size() + " problem(s):");
             for (ProblemInfo p : problemRepository.listProblems()) {
                 System.out.println("  [" + p.getId() + "] " + p.getTitle()
-                        + " (tests=" + p.getTestCount() + ", timeLimit=" + p.getTimeLimitMs() + "ms)");
+                        + " (tests=" + p.getTestCount()
+                        + ", timeLimit=" + p.getTimeLimitMs() + "ms"
+                        + ", memLimit=" + p.getMemoryLimitMb() + "MB)");
             }
-            System.out.println("Admin commands: start <minutes> | status | stop | plagiarism | help");
+            System.out.println("Admin commands: start <minutes> | status | stop | plagiarism | shutdown | help");
 
-            while (!ss.isClosed()) {
+            while (!ss.isClosed() && !stopped.get()) {
                 try {
                     Socket socket = ss.accept();
+                    if (stopped.get()) {
+                        socket.close();
+                        break;
+                    }
                     long clientId = clientCounter.getAndIncrement();
                     ClientHandler handler = new ClientHandler(
                             clientId,
@@ -121,7 +180,7 @@ public final class CodeJudgeServer {
                     Thread t = new Thread(handler, "client-" + clientId);
                     t.start();
                 } catch (IOException e) {
-                    if (ss.isClosed()) {
+                    if (ss.isClosed() || stopped.get()) {
                         break;
                     }
                     System.err.println("[Server] Error accepting client: " + e.getMessage());
@@ -140,7 +199,7 @@ public final class CodeJudgeServer {
     void runAdminConsole(InputStream in, PrintStream out) {
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
             String line;
-            while ((line = reader.readLine()) != null) {
+            while (!stopped.get() && (line = reader.readLine()) != null) {
                 String trimmed = line.trim();
                 if (trimmed.isEmpty()) {
                     continue;
@@ -148,7 +207,9 @@ public final class CodeJudgeServer {
                 handleAdminCommand(trimmed, out);
             }
         } catch (IOException e) {
-            System.err.println("[Admin] Console reader stopped: " + e.getMessage());
+            if (!stopped.get()) {
+                System.err.println("[Admin] Console reader stopped: " + e.getMessage());
+            }
         }
     }
 
@@ -180,27 +241,46 @@ public final class CodeJudgeServer {
             case "plagiarism":
                 out.println("[Admin] " + plagiarismDetector.formatFlaggedPairsReport());
                 break;
+            case "shutdown":
+            case "exit":
+                out.println("[Admin] Shutting down CodeJudge server...");
+                stop();
+                break;
             case "help":
-                out.println("[Admin] Commands: start <minutes> | status | stop | plagiarism | help");
+                out.println("[Admin] Commands: start <minutes> | status | stop | plagiarism | shutdown | help");
                 break;
             default:
                 out.println("[Admin] Unknown command '" + cmd
-                        + "'. Commands: start <minutes> | status | stop | plagiarism | help");
+                        + "'. Commands: start <minutes> | status | stop | plagiarism | shutdown | help");
                 break;
         }
     }
 
     public void stop() {
+        if (!stopped.compareAndSet(false, true)) {
+            return;
+        }
         contestManager.shutdown();
+
+        Message shutdownMsg = Message.builder(Protocol.TYPE_SERVER_SHUTDOWN)
+                .header("push", "true")
+                .header("message", "Server is shutting down.")
+                .build();
+        for (ClientHandler client : activeClients) {
+            try {
+                client.send(shutdownMsg);
+            } catch (IOException ignored) {
+            }
+            client.closeQuietly();
+        }
+        activeClients.clear();
+
         ServerSocket ss = this.serverSocket;
         if (ss != null && !ss.isClosed()) {
             try {
                 ss.close();
             } catch (IOException ignored) {
             }
-        }
-        for (ClientHandler client : activeClients) {
-            client.closeQuietly();
         }
     }
 
@@ -212,6 +292,10 @@ public final class CodeJudgeServer {
         if (args.length >= 1) {
             try {
                 port = Integer.parseInt(args[0]);
+                if (port < 1 || port > 65535) {
+                    System.err.println("Port out of range (1-65535): " + port);
+                    System.exit(1);
+                }
             } catch (NumberFormatException e) {
                 System.err.println("Invalid port: " + args[0]);
                 System.exit(1);

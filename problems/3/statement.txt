@@ -1,0 +1,27 @@
+Problem 3: Reverse Words
+Time Limit: 2.0 seconds
+Memory Limit: 256 MB
+
+Given T lines of text, reverse the order of space-separated words on each line.
+Each word is a maximal sequence of non-whitespace characters. Words in the output
+for each line must be separated by a single space, with no leading or trailing spaces.
+
+Input Format:
+- First line: integer T (1 <= T <= 100)
+- Next T lines: each line contains 1 to 1000 words made of printable ASCII characters
+  (each line length <= 10000).
+
+Output Format:
+- T lines, each with the words of the corresponding input line in reverse order,
+  separated by single spaces.
+
+Sample Input:
+3
+hello world
+CodeJudge is fun
+java
+
+Sample Output:
+world hello
+fun is CodeJudge
+java

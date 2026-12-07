@@ -10,6 +10,7 @@ import java.io.BufferedOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -25,10 +26,11 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Interactive console client for CodeJudge with a background server listener thread
- * for real-time countdowns, leaderboard pushes, and contest-end notifications.
+ * Interactive console client for CodeJudge with remote LAN support, a background server listener
+ * thread, and graceful edge-case handling.
  */
 public final class CodeJudgeClient {
+    private static final int CONNECT_TIMEOUT_MS = 10_000;
     private static final long REQUEST_TIMEOUT_SECONDS = 60L;
 
     private final String host;
@@ -38,7 +40,9 @@ public final class CodeJudgeClient {
             new ConcurrentHashMap<>();
     private final AtomicLong reqSequence = new AtomicLong(1);
 
+    private volatile Socket activeSocket;
     private volatile boolean closing = false;
+    private volatile boolean serverShutDown = false;
     private volatile boolean awaitingMenuInput = false;
     private volatile String contestSummary = "NOT_STARTED";
 
@@ -48,8 +52,11 @@ public final class CodeJudgeClient {
     }
 
     public void run() {
-        try (Socket socket = new Socket(host, port);
+        try (Socket socket = new Socket();
              Scanner scanner = new Scanner(System.in, StandardCharsets.UTF_8)) {
+            socket.connect(new InetSocketAddress(host, port), CONNECT_TIMEOUT_MS);
+            this.activeSocket = socket;
+
             InputStream in = new BufferedInputStream(socket.getInputStream());
             OutputStream out = new BufferedOutputStream(socket.getOutputStream());
 
@@ -67,52 +74,75 @@ public final class CodeJudgeClient {
             }
 
             boolean running = true;
-            while (running) {
+            while (running && !serverShutDown) {
                 printMenu(username);
                 awaitingMenuInput = true;
                 boolean hasLine = scanner.hasNextLine();
                 awaitingMenuInput = false;
+                if (serverShutDown) {
+                    break;
+                }
                 if (!hasLine) {
                     sendQuit(out);
                     break;
                 }
                 String choice = scanner.nextLine().trim();
-                switch (choice) {
-                    case "1":
-                        listProblems(out);
-                        break;
-                    case "2":
-                        viewProblem(scanner, out);
-                        break;
-                    case "3":
-                        submitSolution(scanner, out);
-                        break;
-                    case "4":
-                        viewLeaderboard(out);
-                        break;
-                    case "5":
-                        sendQuit(out);
-                        running = false;
-                        break;
-                    default:
-                        synchronized (consoleLock) {
-                            System.out.println("Invalid option. Enter 1-5.");
+                if (serverShutDown) {
+                    break;
+                }
+                try {
+                    switch (choice) {
+                        case "1":
+                            listProblems(out);
+                            break;
+                        case "2":
+                            viewProblem(scanner, out);
+                            break;
+                        case "3":
+                            submitSolution(scanner, out);
+                            break;
+                        case "4":
+                            viewLeaderboard(out);
+                            break;
+                        case "5":
+                            sendQuit(out);
+                            running = false;
+                            break;
+                        default:
+                            synchronized (consoleLock) {
+                                System.out.println("Invalid option. Enter 1-5.");
+                            }
+                            break;
+                    }
+                } catch (IOException e) {
+                    synchronized (consoleLock) {
+                        if (!serverShutDown) {
+                            System.err.println("Connection lost: " + e.getMessage());
                         }
-                        break;
+                    }
+                    break;
                 }
             }
         } catch (IOException e) {
             synchronized (consoleLock) {
-                System.err.println("Connection error: " + e.getMessage());
+                if (!serverShutDown) {
+                    System.err.println("Connection error (" + host + ":" + port + "): " + e.getMessage());
+                }
             }
         }
     }
 
     private void listenLoop(InputStream in) {
+        String failureReason = "Connection closed";
         try {
             while (!closing) {
                 Message msg = MessageCodec.readMessage(in);
                 if (msg == null) {
+                    break;
+                }
+                if (Protocol.TYPE_SERVER_SHUTDOWN.equals(msg.getType())) {
+                    handlePushMessage(msg);
+                    failureReason = msg.getHeaderOrDefault("message", "Server shut down");
                     break;
                 }
                 String reqId = msg.getHeader("reqid");
@@ -126,16 +156,17 @@ public final class CodeJudgeClient {
                 handlePushMessage(msg);
             }
         } catch (IOException e) {
-            if (!closing) {
+            failureReason = "Disconnected from server: " + e.getMessage();
+            if (!closing && !serverShutDown) {
                 synchronized (consoleLock) {
                     if (awaitingMenuInput) {
                         System.out.println();
                     }
-                    System.err.println("[Disconnected from server: " + e.getMessage() + "]");
+                    System.err.println("[" + failureReason + "]");
                 }
             }
         } finally {
-            IOException closedErr = new IOException("Connection closed");
+            IOException closedErr = new IOException(failureReason);
             for (Map.Entry<String, CompletableFuture<Message>> entry : pendingRequests.entrySet()) {
                 if (pendingRequests.remove(entry.getKey(), entry.getValue())) {
                     entry.getValue().completeExceptionally(closedErr);
@@ -179,6 +210,21 @@ public final class CodeJudgeClient {
                     System.out.println("================================================================");
                     break;
                 }
+                case Protocol.TYPE_SERVER_SHUTDOWN: {
+                    serverShutDown = true;
+                    closing = true;
+                    System.out.println();
+                    System.out.println("[SERVER SHUTDOWN] "
+                            + msg.getHeaderOrDefault("message", "Server is shutting down."));
+                    Socket s = activeSocket;
+                    if (s != null) {
+                        try {
+                            s.close();
+                        } catch (IOException ignored) {
+                        }
+                    }
+                    return;
+                }
                 default:
                     System.out.println("[SERVER " + type + "] " + msg.getHeaderOrDefault("message", msg.getBody()));
                     break;
@@ -215,15 +261,21 @@ public final class CodeJudgeClient {
     }
 
     private String loginFlow(Scanner scanner, OutputStream out) throws IOException {
-        while (true) {
+        while (!serverShutDown) {
             synchronized (consoleLock) {
                 System.out.print("Enter username: ");
                 System.out.flush();
             }
-            if (!scanner.hasNextLine()) {
+            if (!scanner.hasNextLine() || serverShutDown) {
                 return null;
             }
             String username = scanner.nextLine().trim();
+            if (username.isEmpty()) {
+                synchronized (consoleLock) {
+                    System.out.println("Username cannot be empty.");
+                }
+                continue;
+            }
             Message reply = sendRequest(out, Message.builder(Protocol.TYPE_LOGIN)
                     .header("username", username));
 
@@ -238,6 +290,7 @@ public final class CodeJudgeClient {
                 System.out.println("Login failed: " + reply.getHeaderOrDefault("message", "Unknown error"));
             }
         }
+        return null;
     }
 
     private void printMenu(String username) {
@@ -269,8 +322,8 @@ public final class CodeJudgeClient {
             }
             System.out.println();
             System.out.println("Available Problems:");
-            System.out.printf("%-8s %-28s %-14s %-10s%n", "ID", "Title", "Time Limit", "Tests");
-            System.out.println("----------------------------------------------------------------");
+            System.out.printf("%-8s %-26s %-12s %-12s %-8s%n", "ID", "Title", "Time Limit", "Mem Limit", "Tests");
+            System.out.println("----------------------------------------------------------------------");
             for (String line : body.split("\n")) {
                 if (line.trim().isEmpty()) {
                     continue;
@@ -280,7 +333,8 @@ public final class CodeJudgeClient {
                 String title = parts.length > 1 ? parts[1] : "";
                 String timeMs = parts.length > 2 ? parts[2] + " ms" : "";
                 String tests = parts.length > 3 ? parts[3] : "";
-                System.out.printf("%-8s %-28s %-14s %-10s%n", id, title, timeMs, tests);
+                String memMb = parts.length > 4 ? parts[4] + " MB" : Protocol.DEFAULT_MEMORY_LIMIT_MB + " MB";
+                System.out.printf("%-8s %-26s %-12s %-12s %-8s%n", id, title, timeMs, memMb, tests);
             }
         }
     }
@@ -290,10 +344,16 @@ public final class CodeJudgeClient {
             System.out.print("Problem ID: ");
             System.out.flush();
         }
-        if (!scanner.hasNextLine()) {
+        if (!scanner.hasNextLine() || serverShutDown) {
             return;
         }
         String problemId = scanner.nextLine().trim();
+        if (problemId.isEmpty()) {
+            synchronized (consoleLock) {
+                System.out.println("Cancelled: problem ID cannot be empty.");
+            }
+            return;
+        }
         Message reply = sendRequest(out, Message.builder(Protocol.TYPE_GET_PROBLEM)
                 .header("problem", problemId));
 
@@ -303,13 +363,15 @@ public final class CodeJudgeClient {
                 return;
             }
             System.out.println();
-            System.out.println("----------------------------------------------------------------");
+            System.out.println("----------------------------------------------------------------------");
             System.out.println("[" + reply.getHeader("id") + "] " + reply.getHeader("title")
-                    + " | Time Limit: " + reply.getHeader("timelimitms") + " ms"
-                    + " | Hidden Tests: " + reply.getHeader("tests"));
-            System.out.println("----------------------------------------------------------------");
+                    + " | Time: " + reply.getHeader("timelimitms") + " ms"
+                    + " | Memory: " + reply.getHeaderOrDefault("memorylimitmb",
+                            Long.toString(Protocol.DEFAULT_MEMORY_LIMIT_MB)) + " MB"
+                    + " | Tests: " + reply.getHeader("tests"));
+            System.out.println("----------------------------------------------------------------------");
             System.out.println(reply.getBody());
-            System.out.println("----------------------------------------------------------------");
+            System.out.println("----------------------------------------------------------------------");
         }
     }
 
@@ -318,16 +380,22 @@ public final class CodeJudgeClient {
             System.out.print("Problem ID: ");
             System.out.flush();
         }
-        if (!scanner.hasNextLine()) {
+        if (!scanner.hasNextLine() || serverShutDown) {
             return;
         }
         String problemId = scanner.nextLine().trim();
+        if (problemId.isEmpty()) {
+            synchronized (consoleLock) {
+                System.out.println("Cancelled: problem ID cannot be empty.");
+            }
+            return;
+        }
 
         synchronized (consoleLock) {
             System.out.print("Source file path (.c or .java): ");
             System.out.flush();
         }
-        if (!scanner.hasNextLine()) {
+        if (!scanner.hasNextLine() || serverShutDown) {
             return;
         }
         String rawPath = stripQuotes(scanner.nextLine().trim());
@@ -346,6 +414,21 @@ public final class CodeJudgeClient {
             return;
         }
 
+        long fileSize = Files.size(filePath);
+        if (fileSize == 0L) {
+            synchronized (consoleLock) {
+                System.out.println("Submission rejected: source file is empty.");
+            }
+            return;
+        }
+        if (fileSize > Protocol.MAX_SUBMISSION_BYTES) {
+            synchronized (consoleLock) {
+                System.out.println("Submission rejected: file size (" + fileSize
+                        + " bytes) exceeds 64 KB limit (" + Protocol.MAX_SUBMISSION_BYTES + " bytes).");
+            }
+            return;
+        }
+
         String fileName = filePath.getFileName().toString();
         String detectedLang = detectLanguage(fileName);
         synchronized (consoleLock) {
@@ -356,7 +439,7 @@ public final class CodeJudgeClient {
             }
             System.out.flush();
         }
-        if (!scanner.hasNextLine()) {
+        if (!scanner.hasNextLine() || serverShutDown) {
             return;
         }
         String langInput = scanner.nextLine().trim().toLowerCase(Locale.ROOT);
@@ -369,6 +452,21 @@ public final class CodeJudgeClient {
         }
 
         String sourceCode = Files.readString(filePath, StandardCharsets.UTF_8);
+        if (sourceCode.trim().isEmpty()) {
+            synchronized (consoleLock) {
+                System.out.println("Submission rejected: source file is empty.");
+            }
+            return;
+        }
+        int utf8Bytes = sourceCode.getBytes(StandardCharsets.UTF_8).length;
+        if (utf8Bytes > Protocol.MAX_SUBMISSION_BYTES) {
+            synchronized (consoleLock) {
+                System.out.println("Submission rejected: source exceeds 64 KB limit ("
+                        + utf8Bytes + " > " + Protocol.MAX_SUBMISSION_BYTES + " bytes).");
+            }
+            return;
+        }
+
         synchronized (consoleLock) {
             System.out.println("Submitting " + fileName + " (" + language + ") to problem " + problemId + "...");
         }
@@ -536,6 +634,10 @@ public final class CodeJudgeClient {
         if (args.length >= 2) {
             try {
                 port = Integer.parseInt(args[1]);
+                if (port < 1 || port > 65535) {
+                    System.err.println("Port out of range (1-65535): " + port);
+                    System.exit(1);
+                }
             } catch (NumberFormatException e) {
                 System.err.println("Invalid port: " + args[1]);
                 System.exit(1);

@@ -7,6 +7,7 @@ public enum Verdict {
     AC("Accepted"),
     WA("Wrong Answer"),
     TLE("Time Limit Exceeded"),
+    MLE("Memory Limit Exceeded"),
     CE("Compile Error"),
     RE("Runtime Error");
 

@@ -15,6 +15,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -160,7 +161,8 @@ public final class ClientHandler implements Runnable {
             body.append(p.getId()).append('\t')
                     .append(p.getTitle()).append('\t')
                     .append(p.getTimeLimitMs()).append('\t')
-                    .append(p.getTestCount());
+                    .append(p.getTestCount()).append('\t')
+                    .append(p.getMemoryLimitMb());
         }
         sendReply(req, Message.builder(Protocol.TYPE_PROBLEMS)
                 .header("count", list.size())
@@ -183,6 +185,7 @@ public final class ClientHandler implements Runnable {
                 .header("id", info.getId())
                 .header("title", info.getTitle())
                 .header("timelimitms", info.getTimeLimitMs())
+                .header("memorylimitmb", info.getMemoryLimitMb())
                 .header("tests", info.getTestCount())
                 .body(info.getStatement()));
     }
@@ -228,6 +231,13 @@ public final class ClientHandler implements Runnable {
             return;
         }
 
+        int sourceByteLength = sourceCode.getBytes(StandardCharsets.UTF_8).length;
+        if (sourceByteLength > Protocol.MAX_SUBMISSION_BYTES) {
+            sendError(req, "Submission exceeds maximum size of 64 KB ("
+                    + sourceByteLength + " > " + Protocol.MAX_SUBMISSION_BYTES + " bytes)");
+            return;
+        }
+
         LoadedProblem problem = problemOpt.get();
         SubmissionContext contestCtx = contestManager.captureSubmissionStart();
         System.out.println("[Server] Evaluating submission from '" + username
@@ -246,16 +256,22 @@ public final class ClientHandler implements Runnable {
             }
         }
 
-        sendReply(req, Message.builder(Protocol.TYPE_VERDICT)
-                .header("submissionid", result.getSubmissionId())
-                .header("problem", problem.getInfo().getId())
-                .header("language", normalizedLang)
-                .header("verdict", result.getVerdict().name())
-                .header("passed", result.getPassedTests())
-                .header("total", result.getTotalTests())
-                .header("timems", result.getTimeMs())
-                .header("details", result.getDetails())
-                .body(result.getDiagnostics()));
+        try {
+            sendReply(req, Message.builder(Protocol.TYPE_VERDICT)
+                    .header("submissionid", result.getSubmissionId())
+                    .header("problem", problem.getInfo().getId())
+                    .header("language", normalizedLang)
+                    .header("verdict", result.getVerdict().name())
+                    .header("passed", result.getPassedTests())
+                    .header("total", result.getTotalTests())
+                    .header("timems", result.getTimeMs())
+                    .header("details", result.getDetails())
+                    .body(result.getDiagnostics()));
+        } catch (IOException e) {
+            System.out.println("[Server] Client #" + clientId + " (" + username
+                    + ") disconnected before receiving verdict for " + result.getSubmissionId());
+            throw e;
+        }
 
         contestManager.recordVerdict(contestCtx, username, problem.getInfo().getId(), result.getVerdict());
     }

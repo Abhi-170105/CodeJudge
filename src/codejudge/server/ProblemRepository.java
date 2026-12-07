@@ -76,6 +76,19 @@ public final class ProblemRepository {
             }
         }
 
+        long memoryLimitMb = Protocol.DEFAULT_MEMORY_LIMIT_MB;
+        String memLimitProp = props.getProperty("memoryLimitMb");
+        if (memLimitProp != null && !memLimitProp.trim().isEmpty()) {
+            try {
+                long parsed = Long.parseLong(memLimitProp.trim());
+                if (parsed > 0) {
+                    memoryLimitMb = parsed;
+                }
+            } catch (NumberFormatException ignored) {
+                // Keep default 256MB limit.
+            }
+        }
+
         String statement = "";
         Path statementFile = dir.resolve("statement.txt");
         if (Files.isRegularFile(statementFile)) {
@@ -90,7 +103,7 @@ public final class ProblemRepository {
             }
         }
 
-        ProblemInfo info = new ProblemInfo(id, title, timeLimitMs, testCases.size(), statement);
+        ProblemInfo info = new ProblemInfo(id, title, timeLimitMs, memoryLimitMb, testCases.size(), statement);
         return new LoadedProblem(info, dir, testCases);
     }
 

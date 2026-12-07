@@ -5,9 +5,11 @@ import codejudge.server.PlagiarismDetector.PlagiarismReport;
 import codejudge.server.ProblemRepository.LoadedProblem;
 import codejudge.server.ProblemRepository.TestCase;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -15,6 +17,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -69,6 +72,7 @@ public final class SubmissionJudge {
         List<TestCase> testCases = problem.getTestCases();
         int totalTests = testCases.size();
         long timeLimitMs = problem.getInfo().getTimeLimitMs();
+        long memoryLimitMb = problem.getInfo().getMemoryLimitMb();
 
         if (totalTests == 0) {
             return new JudgeResult(
@@ -124,7 +128,18 @@ public final class SubmissionJudge {
                             compile.diagnostics
                     );
                 }
-                runCommand = List.of(exeFile.toAbsolutePath().toString());
+                if (IS_WINDOWS) {
+                    runCommand = List.of(exeFile.toAbsolutePath().toString());
+                } else {
+                    long limitKb = memoryLimitMb * 1024L;
+                    runCommand = List.of(
+                            "/bin/sh",
+                            "-c",
+                            "ulimit -v " + limitKb + " 2>/dev/null; exec \"$1\"",
+                            "_",
+                            exeFile.toAbsolutePath().toString()
+                    );
+                }
             } else if ("java".equals(lang)) {
                 JavaTarget target = resolveJavaTarget(sourceCode, filenameHint);
                 Path sourceFile = workDir.resolve(target.fileStem + ".java");
@@ -145,7 +160,7 @@ public final class SubmissionJudge {
                             compile.diagnostics
                     );
                 }
-                runCommand = List.of("java", "-cp", ".", target.fqcn);
+                runCommand = List.of("java", "-Xmx" + memoryLimitMb + "m", "-cp", ".", target.fqcn);
             } else {
                 return new JudgeResult(
                         submissionId,
@@ -170,11 +185,31 @@ public final class SubmissionJudge {
             }
 
             long maxElapsedMs = 0L;
+            boolean monitorOsMemory = "c".equals(lang);
             for (int i = 0; i < totalTests; i++) {
                 TestCase tc = testCases.get(i);
-                RunResult run = runTestCase(workDir, runCommand, tc.getInputFile(), timeLimitMs);
+                RunResult run = runTestCase(
+                        workDir,
+                        runCommand,
+                        tc.getInputFile(),
+                        timeLimitMs,
+                        monitorOsMemory ? memoryLimitMb : 0L
+                );
                 maxElapsedMs = Math.max(maxElapsedMs, run.elapsedMs);
 
+                if (run.memoryExceeded || ("java".equals(lang) && run.exitCode != 0 && isJavaOomError(run))) {
+                    return new JudgeResult(
+                            submissionId,
+                            Verdict.MLE,
+                            i,
+                            totalTests,
+                            maxElapsedMs,
+                            "Memory limit exceeded (" + memoryLimitMb + " MB) on test " + (i + 1),
+                            run.stderr,
+                            true,
+                            plagiarismReport
+                    );
+                }
                 if (run.timedOut) {
                     return new JudgeResult(
                             submissionId,
@@ -300,7 +335,8 @@ public final class SubmissionJudge {
             Path workDir,
             List<String> command,
             Path inputFile,
-            long timeLimitMs
+            long timeLimitMs,
+            long memoryLimitMb
     ) throws IOException, InterruptedException {
         ProcessBuilder pb = new ProcessBuilder(command);
         pb.directory(workDir.toFile());
@@ -318,28 +354,166 @@ public final class SubmissionJudge {
         outThread.start();
         errThread.start();
 
+        MemoryMonitor memMonitor = memoryLimitMb > 0L
+                ? MemoryMonitor.start(proc, memoryLimitMb * 1024L)
+                : null;
+
         boolean finished = proc.waitFor(timeLimitMs, TimeUnit.MILLISECONDS);
         long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+
+        if (memMonitor != null) {
+            memMonitor.stop();
+        }
 
         if (!finished) {
             destroyProcessTree(proc);
             proc.waitFor(1000, TimeUnit.MILLISECONDS);
             outThread.join(500);
             errThread.join(500);
-            return new RunResult(true, -1, elapsedMs, "", stdoutDrain.wasTruncated(), stderrDrain.getText());
+            boolean mle = memMonitor != null && memMonitor.wasExceeded();
+            return new RunResult(true, mle, -1, elapsedMs, "", stdoutDrain.wasTruncated(), stderrDrain.getText());
         }
 
         outThread.join(2000);
         errThread.join(2000);
         int exitCode = proc.exitValue();
+        boolean mle = memMonitor != null && memMonitor.wasExceeded();
         return new RunResult(
                 false,
+                mle,
                 exitCode,
                 elapsedMs,
                 stdoutDrain.getText(),
                 stdoutDrain.wasTruncated(),
                 stderrDrain.getText()
         );
+    }
+
+    private static boolean isJavaOomError(RunResult run) {
+        String err = run.stderr != null ? run.stderr : "";
+        String out = run.stdout != null ? run.stdout : "";
+        return err.contains("OutOfMemoryError") || out.contains("OutOfMemoryError");
+    }
+
+    private static final class MemoryMonitor {
+        private final Process target;
+        private final long limitKb;
+        private final AtomicBoolean exceeded = new AtomicBoolean(false);
+        private final AtomicBoolean stopped = new AtomicBoolean(false);
+        private volatile Process activeQueryProc;
+        private final Thread thread;
+
+        private MemoryMonitor(Process target, long limitKb) {
+            this.target = target;
+            this.limitKb = limitKb;
+            this.thread = new Thread(this::pollLoop, "mem-monitor");
+            this.thread.setDaemon(true);
+        }
+
+        static MemoryMonitor start(Process target, long limitKb) {
+            MemoryMonitor m = new MemoryMonitor(target, limitKb);
+            m.thread.start();
+            return m;
+        }
+
+        void stop() {
+            stopped.set(true);
+            Process p = activeQueryProc;
+            if (p != null) {
+                p.destroyForcibly();
+            }
+            thread.interrupt();
+            try {
+                thread.join(20);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        boolean wasExceeded() {
+            return exceeded.get();
+        }
+
+        private void pollLoop() {
+            long pid = target.pid();
+            while (!stopped.get() && target.isAlive()) {
+                long rssKb = IS_WINDOWS ? queryWindowsMemoryKb(pid) : queryLinuxMemoryKb(pid);
+                if (rssKb > limitKb) {
+                    exceeded.set(true);
+                    destroyProcessTree(target);
+                    return;
+                }
+                if (!IS_WINDOWS) {
+                    try {
+                        Thread.sleep(25);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                }
+            }
+        }
+
+        private long queryWindowsMemoryKb(long pid) {
+            Process q = null;
+            try {
+                ProcessBuilder pb = new ProcessBuilder("tasklist", "/FI", "PID eq " + pid, "/FO", "CSV", "/NH");
+                pb.redirectErrorStream(true);
+                q = pb.start();
+                activeQueryProc = q;
+                String matchedLine = null;
+                try (BufferedReader br = new BufferedReader(
+                        new InputStreamReader(q.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        String trimmed = line.trim();
+                        if (trimmed.startsWith("\"")) {
+                            matchedLine = trimmed;
+                            break;
+                        }
+                    }
+                }
+                q.waitFor(1000, TimeUnit.MILLISECONDS);
+                if (matchedLine != null) {
+                    int lastCol = matchedLine.lastIndexOf("\",\"");
+                    if (lastCol > 0) {
+                        String memField = matchedLine.substring(lastCol + 3);
+                        String digits = memField.replaceAll("[^0-9]", "");
+                        if (!digits.isEmpty()) {
+                            return Long.parseLong(digits);
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            } finally {
+                activeQueryProc = null;
+                if (q != null && q.isAlive()) {
+                    q.destroyForcibly();
+                }
+            }
+            return -1L;
+        }
+
+        private static long queryLinuxMemoryKb(long pid) {
+            Path statusFile = Path.of("/proc", Long.toString(pid), "status");
+            try {
+                if (!Files.isRegularFile(statusFile)) {
+                    return -1L;
+                }
+                for (String line : Files.readAllLines(statusFile, StandardCharsets.UTF_8)) {
+                    if (line.startsWith("VmRSS:") || line.startsWith("VmHWM:")) {
+                        String digits = line.replaceAll("[^0-9]", "");
+                        if (!digits.isEmpty()) {
+                            long kb = Long.parseLong(digits);
+                            if (kb > 0L) {
+                                return kb;
+                            }
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            return -1L;
+        }
     }
 
     private static void destroyProcessTree(Process proc) {
@@ -602,6 +776,7 @@ public final class SubmissionJudge {
 
     private static final class RunResult {
         final boolean timedOut;
+        final boolean memoryExceeded;
         final int exitCode;
         final long elapsedMs;
         final String stdout;
@@ -610,6 +785,7 @@ public final class SubmissionJudge {
 
         RunResult(
                 boolean timedOut,
+                boolean memoryExceeded,
                 int exitCode,
                 long elapsedMs,
                 String stdout,
@@ -617,6 +793,7 @@ public final class SubmissionJudge {
                 String stderr
         ) {
             this.timedOut = timedOut;
+            this.memoryExceeded = memoryExceeded;
             this.exitCode = exitCode;
             this.elapsedMs = elapsedMs;
             this.stdout = stdout;
